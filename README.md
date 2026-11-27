@@ -19,7 +19,8 @@ Options:
 | `-m, --model` | model name (substring ok) |
 | `-u, --url` | server URL (default: auto-detect) |
 | `--api-key` | API key (or `LOCALCODE_API_KEY`) |
-| `--ctx` | context window (default 32768) |
+| `--ctx` | context window (default 32768; 131072 on Magnitude) |
+| `--temperature` | sampling temperature (default 0.3, or `LOCALCODE_TEMPERATURE`) |
 | `--yolo` | don't ask before running commands or editing files |
 | `--no-think` | disable model reasoning |
 | `--fallback-url/-api-key/-model` | server to switch to if the main one errors |

@@ -32,6 +32,8 @@ STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
 HISTORY_FILE = os.path.join(CONFIG_DIR, "history")
 
 DEFAULT_CTX = 32768
+MAGNITUDE_CTX = 131072
+DEFAULT_TEMPERATURE = 0.3  # low: fewer malformed tool calls
 MAX_STEPS = 60
 MAX_TOOL_OUTPUT = 12000
 MAX_OUTPUT_TOKENS = 16384  # stops a looping model from generating forever
@@ -39,6 +41,7 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".next", "d
 
 CANDIDATE_SERVERS = [
     "http://localhost:11434",      # Ollama
+    "http://localhost:10100/inference/v1",  # Magnitude
     "http://localhost:1234/v1",    # LM Studio
     "http://localhost:8080/v1",    # llama.cpp server
     "http://localhost:8000/v1",    # vLLM
@@ -388,16 +391,17 @@ class Backend:
         return None
 
     # -- chat -------------------------------------------------------------
-    def chat(self, model, messages, tools, num_ctx, think):
+    def chat(self, model, messages, tools, num_ctx, think, temperature=DEFAULT_TEMPERATURE):
         """Yields ("think", s) / ("text", s) events; finally ("done", calls, stats)."""
         if self.kind == "ollama":
-            yield from self._chat_ollama(model, messages, tools, num_ctx, think)
+            yield from self._chat_ollama(model, messages, tools, num_ctx, think, temperature)
         else:
-            yield from self._chat_openai(model, messages, tools)
+            yield from self._chat_openai(model, messages, tools, think, temperature)
 
-    def _chat_ollama(self, model, messages, tools, num_ctx, think):
+    def _chat_ollama(self, model, messages, tools, num_ctx, think, temperature):
         payload = {"model": model, "messages": messages, "stream": True,
-                   "options": {"num_ctx": num_ctx, "num_predict": MAX_OUTPUT_TOKENS}, "keep_alive": "30m"}
+                   "options": {"num_ctx": num_ctx, "num_predict": MAX_OUTPUT_TOKENS, "temperature": temperature},
+                   "keep_alive": "30m"}
         if tools:
             payload["tools"] = tools
         if think is not None:
@@ -424,7 +428,8 @@ class Backend:
                     calls.append({"id": tc.get("id"), "name": fn.get("name", ""), "args": fn.get("arguments", {})})
                 if chunk.get("done"):
                     done_received = True
-                    stats = {"prompt_tokens": chunk.get("prompt_eval_count", 0),
+                    stats = {"truncated": chunk.get("done_reason") == "length",
+                             "prompt_tokens": chunk.get("prompt_eval_count", 0),
                              "output_tokens": chunk.get("eval_count", 0),
                              "seconds": (chunk.get("eval_duration") or 0) / 1e9}
         yield from splitter.flush()
@@ -432,10 +437,13 @@ class Backend:
             raise BackendError("Stream interrupted prematurely (model may have been unloaded by another process)")
         yield ("done", calls, stats)
 
-    def _chat_openai(self, model, messages, tools):
-        payload = {"model": model, "messages": messages, "stream": True, "max_tokens": MAX_OUTPUT_TOKENS}
+    def _chat_openai(self, model, messages, tools, think, temperature):
+        payload = {"model": model, "messages": messages, "stream": True, "max_tokens": MAX_OUTPUT_TOKENS,
+                   "temperature": temperature}
         if tools:
             payload["tools"] = tools
+        if think is False:
+            payload["reasoning_effort"] = "none"
         resp = http(self.base + "/chat/completions", payload, timeout=900, stream=True, headers=self.headers)
         partial, stats, splitter = {}, {}, ThinkSplitter()
         done_received = False
@@ -455,6 +463,8 @@ class Backend:
                     stats["prompt_tokens"] = chunk["usage"].get("prompt_tokens", 0)
                     stats["output_tokens"] = chunk["usage"].get("completion_tokens", 0)
                 for choice in chunk.get("choices") or []:
+                    if choice.get("finish_reason") == "length":
+                        stats["truncated"] = True
                     delta = choice.get("delta") or {}
                     reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                     if reasoning:
@@ -544,6 +554,10 @@ def extract_text_tool_calls(text, tool_names):
     return calls
 
 
+# A call block that was clearly attempted (not just a tag mentioned in `backticks`).
+ATTEMPTED_CALL_RE = re.compile(r"(?<!`)(?:<(?:tool_call|lc_tool)>\s*(?:```(?:json)?\s*)?(?:\{|<name>|<function=)|<function=[\w.-]+>\s*<parameter=)")
+
+
 def strip_text_tool_calls(text):
     text = re.sub(r"<(tool_call|lc_tool)>.*?(?:</\1>|$)", "", text, flags=re.S)
     text = re.sub(r"<function=[\w.-]+>.*?</function>", "", text, flags=re.S)
@@ -605,6 +619,13 @@ NULLABLE_TOOLS = [{**t, "parameters": {**t["parameters"], "properties": {
     k: v if k in t["parameters"].get("required", []) else {**v, "type": [v["type"], "null"]}
     for k, v in t["parameters"]["properties"].items()}}} for t in TOOLS]
 NEEDS_APPROVAL = {"bash", "write_file", "edit_file"}
+CUT_OFF = ("Error: your reply hit the output limit and was cut off, so this call was NOT executed. "
+           "Do it in smaller pieces: write a short file first, then add to it with several edit_file calls.")
+CUT_OFF_TEXT = ("(Your last reply hit the output limit and was cut off. Continue, in smaller pieces: "
+                "keep each reply and each tool call short.)")
+BAD_CALL_TEXT = ("(Your last reply contained a tool call that could not be read, so nothing was executed. "
+                 "Send it again as one complete, valid tool call.)")
+MAX_NUDGES = 2  # per turn, for cut-off or unreadable replies
 DECLINED = ("DENIED by the user: this action was NOT executed and produced no output. "
             "Never claim it ran or guess its result.")
 
@@ -837,6 +858,8 @@ class Agent:
         self.native_tools = True
         self.last_prompt_tokens = 0
         self.ctx_override = args.ctx
+        self.temperature = args.temperature
+        self.no_think = args.no_think
         self.think = False if args.no_think else None
         self.fallbacks = list(args.fallbacks)
         self.set_model(model)
@@ -862,14 +885,17 @@ class Agent:
             self.think = (self.think is not False) if info.get("thinking") else None
             max_ctx = info.get("ctx") or self.backend.model_ctx(name) or DEFAULT_CTX
         else:
-            self.think = None
+            # Magnitude reasons at its highest effort unless told not to, so default it to off there.
+            magnitude = ":10100/inference" in self.backend.base
+            self.think = False if magnitude or self.no_think else None
             max_ctx = info.get("ctx") or DEFAULT_CTX
         # If the model is already loaded (e.g. by another app), match its context size:
         # a different num_ctx makes Ollama reload the whole model.
         loaded_ctx = self.backend.loaded().get(name)
         # --ctx is capped at what the model supports, so a big override doesn't break a small fallback model.
         override = self.ctx_override and min(self.ctx_override, info.get("ctx") or max_ctx or self.ctx_override)
-        self.num_ctx = override or loaded_ctx or min(max_ctx, DEFAULT_CTX)
+        default = MAGNITUDE_CTX if ":10100/inference" in self.backend.base else DEFAULT_CTX
+        self.num_ctx = override or loaded_ctx or min(max_ctx, default)
 
     def swap_warning(self):
         others = [n for n in self.backend.loaded() if n != self.model]
@@ -962,7 +988,7 @@ class Agent:
                     out(yellow(f"  [{self.model} has no native tool calling - switching to text tool calls]"))
                     self.native_tools = False
                     continue
-                if self.think is not None and "think" in msg and "support" in msg:
+                if self.think is not None and ("reasoning_effort" in msg or ("think" in msg and "support" in msg)):
                     self.think = None
                     continue
                 if self.use_fallback(f"{self.model} failed: {short(str(e), 120)}"):
@@ -978,7 +1004,8 @@ class Agent:
         return " waiting - Ollama may be busy with another app's request, or the model is writing a long tool call"
 
     def events(self, hide_calls):
-        for ev in self.backend.chat(self.model, self.wire_messages(), self.tool_schemas(), self.num_ctx, self.think):
+        for ev in self.backend.chat(self.model, self.wire_messages(), self.tool_schemas(), self.num_ctx, self.think,
+                                    self.temperature):
             if ev[0] == "done":
                 yield from hide_calls.flush()
                 yield ev
@@ -1038,6 +1065,14 @@ class Agent:
                 text = strip_text_tool_calls(text)
         for i, c in enumerate(calls):
             c["id"] = c.get("id") or f"call_{len(self.messages)}_{i}"
+            # History must only hold dict arguments: a raw broken string gets re-encoded on the next
+            # request and the server can then reject every request after it.
+            try:
+                c["args"] = parse_args(c["args"])
+            except ValueError as e:
+                c["args"], c["error"] = {}, f"Error: {e}. Call the tool again with a valid JSON object."
+        if calls and stats.get("truncated"):
+            calls[-1]["error"] = CUT_OFF  # only the last call can be the incomplete one
         if stats.get("prompt_tokens"):
             self.last_prompt_tokens = stats["prompt_tokens"] + stats.get("output_tokens", 0)
         self.stats = stats
@@ -1082,13 +1117,10 @@ class Agent:
         return False, f"{DECLINED} The user said: {ans}"
 
     def run_tool(self, call):
-        name = call["name"]
-        try:
-            args = parse_args(call["args"])
-        except ValueError as e:
-            out(red(f"  ● {name}: {e}"))
-            return f"Error: {e}. Call the tool again with a valid JSON object."
-        call["args"] = args
+        name, args = call["name"], call["args"]
+        if call.get("error"):
+            out(red(f"  ● {name}: {short(call['error'], 200)}"))
+            return call["error"]
         if name not in TOOL_NAMES:
             out(red(f"  ● unknown tool {name}"))
             return f"Error: unknown tool '{name}'. Available: {', '.join(sorted(TOOL_NAMES))}"
@@ -1111,13 +1143,23 @@ class Agent:
         self.messages.append({"role": "user", "content": user_text})
         recent = []
         nudged = False
+        nudges = 0
         try:
             for _ in range(MAX_STEPS):
                 self.compact()
                 text, raw, calls = self.call_model()
                 self.messages.append({"role": "assistant", "content": text, "raw": raw, "tool_calls": calls})
                 if not calls:
-                    if not text.strip() and not nudged:
+                    problem = (CUT_OFF_TEXT if self.stats.get("truncated") else
+                               BAD_CALL_TEXT if ATTEMPTED_CALL_RE.search(text) else None)
+                    if problem and nudges < MAX_NUDGES:
+                        nudges += 1
+                        out(yellow(f"  [{'reply cut off' if problem == CUT_OFF_TEXT else 'unreadable tool call'} - asking the model to retry]"))
+                        self.messages.append({"role": "user", "content": problem})
+                        continue
+                    if problem:
+                        out(yellow("  [the model's reply is still cut off or unreadable - stopping]"))
+                    elif not text.strip() and not nudged:
                         nudged = True
                         self.messages.append({"role": "user", "content": "(Your last reply was empty. Continue with the task: call a tool or give your answer.)"})
                         continue
@@ -1300,7 +1342,9 @@ def main():
     ap.add_argument("-m", "--model", help="model name (substring ok)")
     ap.add_argument("-u", "--url", default=os.environ.get("LOCALCODE_URL"), help="server URL (default: auto-detect)")
     ap.add_argument("--api-key", default=os.environ.get("LOCALCODE_API_KEY"))
-    ap.add_argument("--ctx", type=int, default=int(os.environ.get("LOCALCODE_CTX", 0)) or None, help=f"context window (default {DEFAULT_CTX})")
+    ap.add_argument("--ctx", type=int, default=int(os.environ.get("LOCALCODE_CTX", 0)) or None, help=f"context window (default {DEFAULT_CTX}; {MAGNITUDE_CTX} on Magnitude)")
+    ap.add_argument("--temperature", type=float, default=float(os.environ.get("LOCALCODE_TEMPERATURE") or DEFAULT_TEMPERATURE),
+                    help=f"sampling temperature (default {DEFAULT_TEMPERATURE})")
     ap.add_argument("--yolo", action="store_true", help="don't ask before running commands or editing files")
     ap.add_argument("--no-think", action="store_true", help="disable model reasoning")
     ap.add_argument("--fallback-url", default=os.environ.get("LOCALCODE_FALLBACK_URL"), help="server to switch to if the main one errors")
