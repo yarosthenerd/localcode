@@ -43,6 +43,8 @@ CANDIDATE_SERVERS = [
     "http://localhost:8080/v1",    # llama.cpp server
     "http://localhost:8000/v1",    # vLLM
     "http://localhost:5000/v1",    # text-generation-webui
+    "http://localhost:8008/v1",    # vLLM (alternative port)
+    "http://localhost:3000/v1",    # Custom server
 ]
 
 # ---------------------------------------------------------------- terminal
@@ -402,6 +404,7 @@ class Backend:
             payload["think"] = think
         resp = http(self.base + "/api/chat", payload, timeout=900, stream=True, headers=self.headers)
         calls, stats, splitter = [], {}, ThinkSplitter()
+        done_received = False
         with resp:
             for line in resp:
                 if not line.strip():
@@ -409,6 +412,8 @@ class Backend:
                 chunk = json.loads(line)
                 if "error" in chunk:
                     raise BackendError(chunk["error"])
+                if chunk.get("done"):
+                    done_received = True
                 msg = chunk.get("message") or {}
                 if msg.get("thinking"):
                     yield ("think", msg["thinking"])
@@ -418,10 +423,13 @@ class Backend:
                     fn = tc.get("function") or {}
                     calls.append({"id": tc.get("id"), "name": fn.get("name", ""), "args": fn.get("arguments", {})})
                 if chunk.get("done"):
+                    done_received = True
                     stats = {"prompt_tokens": chunk.get("prompt_eval_count", 0),
                              "output_tokens": chunk.get("eval_count", 0),
                              "seconds": (chunk.get("eval_duration") or 0) / 1e9}
         yield from splitter.flush()
+        if not done_received:
+            raise BackendError("Stream interrupted prematurely (model may have been unloaded by another process)")
         yield ("done", calls, stats)
 
     def _chat_openai(self, model, messages, tools):
@@ -430,6 +438,7 @@ class Backend:
             payload["tools"] = tools
         resp = http(self.base + "/chat/completions", payload, timeout=900, stream=True, headers=self.headers)
         partial, stats, splitter = {}, {}, ThinkSplitter()
+        done_received = False
         with resp:
             for raw in resp:
                 line = raw.decode(errors="replace").strip()
@@ -437,6 +446,7 @@ class Backend:
                     continue
                 data = line[5:].strip()
                 if data == "[DONE]":
+                    done_received = True
                     break
                 chunk = json.loads(data)
                 if chunk.get("error"):
@@ -458,6 +468,8 @@ class Backend:
                         slot["name"] += fn.get("name") or ""
                         slot["args"] += fn.get("arguments") or ""
         yield from splitter.flush()
+        if not done_received:
+            raise BackendError("Stream interrupted prematurely (connection dropped or model unloaded)")
         yield ("done", [partial[k] for k in sorted(partial)], stats)
 
 
@@ -677,13 +689,13 @@ class Tools:
         p = self.path(path)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         existed = os.path.exists(p)
-        with open(p, "w") as f:
+        with open(p, "w", encoding="utf-8") as f:
             f.write(content)
         return f"{'Overwrote' if existed else 'Created'} {p} ({len(content.splitlines())} lines)"
 
     def t_edit_file(self, path, old_string, new_string, replace_all=False):
         p = self.path(path)
-        with open(p) as f:
+        with open(p, encoding="utf-8") as f:
             text = f.read()
         if old_string == new_string:
             return "Error: old_string and new_string are identical."
@@ -695,15 +707,15 @@ class Tools:
             if len(matches) == 1:
                 m = matches[0]
                 text = text[:m.start()] + new_string.strip("\n") + text[m.end():]
-                with open(p, "w") as f:
+                with open(p, "w", encoding="utf-8") as f:
                     f.write(text)
-                return f"Edited {p} (matched ignoring whitespace differences)"
+                return f"Edited {p} (matched ignoring whitespace differences).\nWARNING: Your old_string did not match exactly. Next time, copy the exact text from read_file."
             return (f"Error: old_string not found in {p}. Re-read the file with read_file and copy the exact text "
                     "(without the line-number prefix).")
         if n > 1 and not replace_all:
             return f"Error: old_string occurs {n} times in {p}. Add surrounding lines to make it unique, or set replace_all=true."
         text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
-        with open(p, "w") as f:
+        with open(p, "w", encoding="utf-8") as f:
             f.write(text)
         return f"Edited {p} ({n if replace_all else 1} replacement{'s' if replace_all and n > 1 else ''})"
 
@@ -807,7 +819,7 @@ def project_instructions(cwd):
         p = os.path.join(cwd, name)
         if os.path.isfile(p):
             try:
-                with open(p) as f:
+                with open(p, encoding="utf-8") as f:
                     return f"\nProject instructions from {name}:\n{f.read()[:6000]}\n"
             except OSError:
                 pass
@@ -932,11 +944,20 @@ class Agent:
 
     # -- one model call ---------------------------------------------------
     def call_model(self):
+        retries = 0
         while True:
             try:
                 return self._stream_once()
             except BackendError as e:
                 msg = str(e).lower()
+                m = re.search(r"retry in (\d+(?:\.\d+)?)s", msg)
+                if m and retries < 3:  # 429: wait out the rate-limit window instead of burning a fallback
+                    retries += 1
+                    wait = min(float(m.group(1)) + 1, 60)
+                    out(yellow(f"  [rate limited - waiting {wait:.0f}s (retry {retries}/3)]"))
+                    time.sleep(wait)
+                    continue
+                retries = 0
                 if self.native_tools and "does not support tools" in msg:
                     out(yellow(f"  [{self.model} has no native tool calling - switching to text tool calls]"))
                     self.native_tools = False
