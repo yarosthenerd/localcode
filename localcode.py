@@ -7,6 +7,7 @@ Standard library only.
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -21,6 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 
 try:
     import readline
@@ -30,11 +32,13 @@ except ImportError:  # pragma: no cover
 CONFIG_DIR = os.path.expanduser("~/.config/localcode")
 STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
 HISTORY_FILE = os.path.join(CONFIG_DIR, "history")
+SESSION_DIR = os.path.join(CONFIG_DIR, "sessions")
 
 DEFAULT_CTX = 32768
 MAGNITUDE_CTX = 131072
 DEFAULT_TEMPERATURE = 0.3  # low: fewer malformed tool calls
-MAX_STEPS = 60
+MAX_STEPS = 200
+COMPACT_AT, COMPACT_TO = 0.75, 0.5  # compact when this full, down to this (the gap protects the prompt cache)
 MAX_TOOL_OUTPUT = 12000
 MAX_OUTPUT_TOKENS = 16384  # stops a looping model from generating forever
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".next", "dist", "build", ".cache", ".mypy_cache", ".pytest_cache", "target"}
@@ -393,10 +397,13 @@ class Backend:
     # -- chat -------------------------------------------------------------
     def chat(self, model, messages, tools, num_ctx, think, temperature=DEFAULT_TEMPERATURE):
         """Yields ("think", s) / ("text", s) events; finally ("done", calls, stats)."""
-        if self.kind == "ollama":
-            yield from self._chat_ollama(model, messages, tools, num_ctx, think, temperature)
-        else:
-            yield from self._chat_openai(model, messages, tools, think, temperature)
+        try:
+            if self.kind == "ollama":
+                yield from self._chat_ollama(model, messages, tools, num_ctx, think, temperature)
+            else:
+                yield from self._chat_openai(model, messages, tools, think, temperature)
+        except (OSError, HTTPException, ValueError) as e:
+            raise BackendError(f"stream interrupted: {type(e).__name__}: {e}") from None
 
     def _chat_ollama(self, model, messages, tools, num_ctx, think, temperature):
         payload = {"model": model, "messages": messages, "stream": True,
@@ -531,18 +538,57 @@ def parse_call_block(body):
     return None
 
 
+CALL_BLOCK_RE = re.compile(r"<(tool_call|lc_tool)>(.*?)(?:</\1>|\Z)|<function=([\w.-]+)>(.*?)(?:(</function>)|\Z)", re.S)
+# What a clearly attempted call looks like, as opposed to a tag that is only mentioned.
+ATTEMPTED_CALL_RE = re.compile(r"<(?:tool_call|lc_tool)>\s*(?:```(?:json)?\s*)?(?:\{|<name>|<function=)|<function=[\w.-]+>\s*<parameter=")
+FUNCTION_RE = re.compile(r"<function=([\w.-]+)>(.*?)</function>", re.S)
+
+
+def call_blocks(text):
+    """[(match, quoted)] for each call block; quoted means inside a code fence or inline backticks."""
+    res, prose, last = [], "", 0
+    for m in CALL_BLOCK_RE.finditer(text):
+        prose += text[last:m.start()]
+        last = m.end()
+        fenced = len(re.findall(r"^[ \t]*(?:```|~~~)", prose, re.M)) % 2 == 1
+        res.append((m, fenced or prose.rsplit("\n", 1)[-1].count("`") % 2 == 1))
+    return res
+
+
+def ends_with_block(text, blocks):
+    """True if nothing but closing tags and fences follows the last call block."""
+    return bool(blocks) and not re.sub(r"</?tool_call>|```|~~~|\s", "", text[blocks[-1][0].end():])
+
+
+def failed_call(text):
+    """The reply ends in what was meant to be a call (unreadable, or wrapped in a code fence)."""
+    blocks = call_blocks(text)
+    return ends_with_block(text, blocks) and bool(ATTEMPTED_CALL_RE.match(blocks[-1][0].group()))
+
+
+def _function_call(name, body):
+    params = {k: v.strip("\n") for k, v in re.findall(r"<parameter=([\w.-]+)>(.*?)</parameter>", body, re.S)}
+    return {"id": None, "name": name, "args": params}
+
+
 def extract_text_tool_calls(text, tool_names):
-    """Find tool calls a model wrote as plain text instead of native tool calls."""
+    """Find tool calls a model wrote as plain text instead of native tool calls.
+    Quoted examples don't count, and neither does a call the reply goes on talking after:
+    a model that means to run a tool stops and waits."""
     calls = []
-    for m in re.finditer(r"<(tool_call|lc_tool)>\s*(.*?)\s*(?:</\1>|$)", text, re.S):
-        call = parse_call_block(m.group(2))
-        if call:
-            calls.append(call)
-    # Qwen3-Coder XML style: <function=name><parameter=k>v</parameter></function>
-    for m in re.finditer(r"<function=([\w.-]+)>(.*?)</function>", text, re.S):
-        params = {k: v.strip("\n") for k, v in re.findall(r"<parameter=([\w.-]+)>(.*?)</parameter>", m.group(2), re.S)}
-        calls.append({"id": None, "name": m.group(1), "args": params})
-    if not calls:
+    blocks = call_blocks(text)
+    if ends_with_block(text, blocks):
+        for m, quoted in blocks:
+            if quoted:
+                continue
+            if m.group(3):  # Qwen3-Coder XML style: <function=name><parameter=k>v</parameter></function>
+                if m.group(5):
+                    calls.append(_function_call(m.group(3), m.group(4)))
+            elif FUNCTION_RE.search(m.group(2)):
+                calls += [_function_call(f[1], f[2]) for f in FUNCTION_RE.finditer(m.group(2))]
+            elif call := parse_call_block(m.group(2)):
+                calls.append(call)
+    if not calls and not blocks:
         s = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
         if s.startswith("{") and s.endswith("}"):
             try:
@@ -552,10 +598,6 @@ def extract_text_tool_calls(text, tool_names):
             except ValueError:
                 pass
     return calls
-
-
-# A call block that was clearly attempted (not just a tag mentioned in `backticks`).
-ATTEMPTED_CALL_RE = re.compile(r"(?<!`)(?:<(?:tool_call|lc_tool)>\s*(?:```(?:json)?\s*)?(?:\{|<name>|<function=)|<function=[\w.-]+>\s*<parameter=)")
 
 
 def strip_text_tool_calls(text):
@@ -623,8 +665,8 @@ CUT_OFF = ("Error: your reply hit the output limit and was cut off, so this call
            "Do it in smaller pieces: write a short file first, then add to it with several edit_file calls.")
 CUT_OFF_TEXT = ("(Your last reply hit the output limit and was cut off. Continue, in smaller pieces: "
                 "keep each reply and each tool call short.)")
-BAD_CALL_TEXT = ("(Your last reply contained a tool call that could not be read, so nothing was executed. "
-                 "Send it again as one complete, valid tool call.)")
+BAD_CALL_TEXT = ("(Your last reply ended with a tool call that was not run: it was unreadable or inside a code block. "
+                 "If you meant to run it, send it again as one complete, valid call. If it was only an example, say so.)")
 MAX_NUDGES = 2  # per turn, for cut-off or unreadable replies
 DECLINED = ("DENIED by the user: this action was NOT executed and produced no output. "
             "Never claim it ran or guess its result.")
@@ -710,14 +752,26 @@ class Tools:
         p = self.path(path)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         existed = os.path.exists(p)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write(content)
+        crlf = existed and self._is_crlf(p)
+        with open(p, "w", encoding="utf-8", newline="\r\n" if crlf else None) as f:
+            f.write(content.replace("\r\n", "\n") if crlf else content)
         return f"{'Overwrote' if existed else 'Created'} {p} ({len(content.splitlines())} lines)"
+
+    @staticmethod
+    def _is_crlf(p):
+        """True if every line break in the file is CRLF."""
+        with open(p, "rb") as f:
+            raw = f.read()
+        return b"\r\n" in raw and raw.count(b"\r\n") == raw.count(b"\n")
 
     def t_edit_file(self, path, old_string, new_string, replace_all=False):
         p = self.path(path)
-        with open(p, encoding="utf-8") as f:
+        # Match on \n and write the file's own endings back; newline="" leaves mixed files untouched.
+        newline = "\r\n" if self._is_crlf(p) else ""
+        with open(p, encoding="utf-8", newline="") as f:
             text = f.read()
+        if newline:
+            text, old_string, new_string = (x.replace("\r\n", "\n") for x in (text, old_string, new_string))
         if old_string == new_string:
             return "Error: old_string and new_string are identical."
         n = text.count(old_string) if old_string else 0
@@ -728,7 +782,7 @@ class Tools:
             if len(matches) == 1:
                 m = matches[0]
                 text = text[:m.start()] + new_string.strip("\n") + text[m.end():]
-                with open(p, "w", encoding="utf-8") as f:
+                with open(p, "w", encoding="utf-8", newline=newline) as f:
                     f.write(text)
                 return f"Edited {p} (matched ignoring whitespace differences).\nWARNING: Your old_string did not match exactly. Next time, copy the exact text from read_file."
             return (f"Error: old_string not found in {p}. Re-read the file with read_file and copy the exact text "
@@ -736,7 +790,7 @@ class Tools:
         if n > 1 and not replace_all:
             return f"Error: old_string occurs {n} times in {p}. Add surrounding lines to make it unique, or set replace_all=true."
         text = text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1)
-        with open(p, "w", encoding="utf-8") as f:
+        with open(p, "w", encoding="utf-8", newline=newline) as f:
             f.write(text)
         return f"Edited {p} ({n if replace_all else 1} replacement{'s' if replace_all and n > 1 else ''})"
 
@@ -852,6 +906,9 @@ class Agent:
         self.backend = backend
         self.tools = Tools()
         self.messages = []
+        self.session = None  # file the conversation is saved to; None = don't save
+        self.session_started = False
+        self.stats = {}
         self.yolo = args.yolo
         self.interactive = not args.prompt
         self.always_allow = set()
@@ -949,28 +1006,148 @@ class Agent:
     def estimate_tokens(self):
         return len(json.dumps(self.wire_messages())) // 3 + 1500
 
+    @staticmethod
+    def _msg_tokens(m):
+        return len(json.dumps([m.get("content"), m.get("tool_calls")])) // 3
+
+    @staticmethod
+    def _shrink(messages, limit):
+        """Cut long tool results and long tool arguments (file contents) down to about `limit` chars."""
+        for m in messages:
+            if m["role"] == "tool" and len(m["content"]) > limit + 100:
+                m["content"] = m["content"][:limit] + "\n... [old output truncated to save context]"
+            elif m["role"] == "assistant":
+                for c in m.get("tool_calls") or []:
+                    for k, v in c["args"].items():
+                        if isinstance(v, str) and len(v) > limit + 100:
+                            c["args"][k] = f"{v[:limit // 2]}... [{len(v) - limit // 2} chars omitted from history]"
+                if len(m.get("raw") or "") > limit * 3:
+                    m["raw"] = truncate_middle(m["raw"], limit * 3)
+
     def compact(self, force=False):
-        budget = int(self.num_ctx * 0.7)
-        if not force and max(self.last_prompt_tokens, self.estimate_tokens()) < budget:
+        estimate = self.estimate_tokens()
+        if not force and max(self.last_prompt_tokens, estimate) < self.num_ctx * COMPACT_AT:
             return
-        # 1) shrink old tool outputs
-        for m in self.messages[:-6]:
-            if m["role"] == "tool" and len(m["content"]) > 400:
-                m["content"] = m["content"][:300] + "\n... [old output truncated to save context]"
-        # 2) drop whole old turns
-        dropped = 0
-        while self.estimate_tokens() > budget and len(self.messages) > 2:
-            nxt = next((i for i, m in enumerate(self.messages[1:], 1) if m["role"] == "user"), None)
-            if nxt is None:
-                break
-            dropped += nxt
-            del self.messages[:nxt]
+        # The estimate can run low; scale the target by what the server actually counted.
+        target = int(self.num_ctx * COMPACT_TO / max(1.0, self.last_prompt_tokens / estimate))
+        before = len(self.messages)
+        # 1) shrink old tool traffic
+        self._shrink(self.messages[:-6], 400)
+        # 2) replace older messages with a summary, keeping a recent tail
+        if force or self.estimate_tokens() > target:
+            sizes = [self._msg_tokens(m) for m in self.messages]
+            fixed = estimate - sum(sizes)
+            tail = max(0, target - fixed) * 0.6
+            if force:
+                tail = min(tail, sum(sizes) * 0.3)
+            # a tail may start anywhere except on a tool result, which needs its call
+            starts = [i for i, m in enumerate(self.messages) if m["role"] != "tool"]
+            cut = next((i for i in starts if sum(sizes[i:]) <= tail), starts[-1] if starts else 0)
+            head = self.messages[:cut]
+            if head and not (len(head) == 1 and head[0].get("summary")):
+                self.messages[:cut] = [self._summarise(head)]
+        # 3) the recent tail alone can be too big
+        for limit, keep in ((400, 2), (4000, 0)):
+            if self.estimate_tokens() > target:
+                self._shrink(self.messages[:len(self.messages) - keep], limit)
         self.last_prompt_tokens = 0
-        out(dim(f"  [context compacted{f', dropped {dropped} old messages' if dropped else ''}]"))
+        gone = before - len(self.messages)
+        out(dim(f"  [context compacted{f', {gone} older messages summarised' if gone > 0 else ''}]"))
+
+    def _summarise(self, head):
+        """One message standing in for `head`. The user's requests are kept verbatim, so the task
+        survives even when the model's summary is poor or fails."""
+        requests, files, log = [], [], []
+        for m in head:
+            if m.get("summary"):
+                requests += m["requests"]
+                files += m["files"]
+                log.append(m["content"])
+            elif m["role"] == "user" and not m.get("auto"):
+                requests.append(truncate_middle(m["content"], 2000))
+                log.append("USER: " + requests[-1])
+            elif m["role"] == "assistant":
+                if m["content"]:
+                    log.append("ASSISTANT: " + short(m["content"], 600))
+                for c in m.get("tool_calls") or []:
+                    log.append(f"CALL {c['name']}: {short(self.describe(c['name'], c['args']), 300)}")
+                    if c["name"] in ("write_file", "edit_file") and c["args"].get("path"):
+                        files.append(c["args"]["path"])
+            elif m["role"] == "tool":
+                log.append("RESULT: " + short(m["content"], 500))
+        if len(requests) > 10:
+            requests = requests[:2] + requests[-8:]
+        files = list(dict.fromkeys(files))[-40:]
+
+        out(dim("  [compacting: summarising older messages…]"))
+        ask = [{"role": "system", "content": "You write handover notes for a coding agent. Be factual and brief."},
+               {"role": "user", "content": "Summarise this work log in under 400 words: what was asked, what is done, "
+                "what was learned (paths, names, commands, errors), and what remains. Do not invent anything.\n\n"
+                + truncate_middle("\n".join(log), min(60000, self.num_ctx))}]
+        notes = ""
+        try:
+            think = None if self.think is None else False
+            for ev in self.backend.chat(self.model, ask, None, self.num_ctx, think, self.temperature):
+                if ev[0] == "text":
+                    notes += ev[1]
+        except BackendError as e:
+            out(yellow(f"  [summary failed: {short(str(e), 100)}]"))
+        notes = truncate_middle(notes.strip(), 4000) or "\n".join(l for l in log if l.startswith("CALL "))[-2000:]
+
+        content = ("[Earlier conversation was compacted to save context. Continue from here; re-read files "
+                   "before editing them.]\n\nThe user's requests so far, oldest first:\n"
+                   + "\n".join(f"- {r}" for r in requests)
+                   + (f"\n\nFiles changed so far: {', '.join(files)}" if files else "")
+                   + f"\n\nNotes on the work so far:\n{notes}")
+        return {"role": "user", "content": content, "auto": True, "summary": True, "requests": requests, "files": files}
+
+    # -- saved sessions ---------------------------------------------------
+    def use_session(self, cwd):
+        self.session = os.path.join(SESSION_DIR, hashlib.sha1(cwd.encode()).hexdigest()[:16] + ".json")
+
+    def save_session(self):
+        if not self.session or not self.messages:
+            return
+        try:
+            os.makedirs(SESSION_DIR, mode=0o700, exist_ok=True)
+            if not self.session_started and os.path.exists(self.session):
+                os.replace(self.session, self.session + ".prev")  # don't lose the last one to a new chat
+            self.session_started = True
+            tmp = self.session + ".tmp"
+            # 0600: tool output in a transcript can contain secrets
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump({"cwd": self.tools.cwd, "messages": self.messages}, f)
+            os.replace(tmp, self.session)
+        except OSError as e:
+            out(yellow(f"  [could not save the session: {e}]"))
+
+    def resume_session(self):
+        """Load the saved conversation for this folder; returns the number of messages (0 = none)."""
+        if not self.session:
+            return 0
+        # once this chat has been saved, the earlier one is in .prev
+        try:
+            with open(self.session + (".prev" if self.session_started else ""), encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return 0
+        self.messages = data.get("messages") or []
+        # killed mid-tool: every call still needs a result
+        done = {m.get("id") for m in self.messages if m["role"] == "tool"}
+        for m in list(self.messages[-1:]):
+            for c in m.get("tool_calls") or []:
+                if c["id"] not in done:
+                    self.messages.append({"role": "tool", "id": c["id"], "name": c["name"], "content": "Interrupted: no result."})
+        if os.path.isdir(data.get("cwd") or ""):
+            self.tools.cwd = data["cwd"]
+        self.session_started = True
+        self.last_prompt_tokens = 0
+        return len(self.messages)
 
     # -- one model call ---------------------------------------------------
     def call_model(self):
-        retries = 0
+        retries = dropped = 0
+        overflowed = False
         while True:
             try:
                 return self._stream_once()
@@ -984,6 +1161,16 @@ class Agent:
                     time.sleep(wait)
                     continue
                 retries = 0
+                if not overflowed and re.search(r"context.{0,40}(exceed|too (long|large)|overflow)|exceed.{0,40}context|prompt is too long|maximum context", msg):
+                    overflowed = True
+                    out(yellow("  [prompt too big for the server - compacting]"))
+                    self.compact(force=True)
+                    continue
+                if dropped < 2 and re.search(r"interrupted|timed out|connection|reset by peer|broken pipe|http 50[234]", msg):
+                    dropped += 1
+                    out(yellow(f"  [{short(str(e), 100)} - retrying ({dropped}/2)]"))
+                    time.sleep(5 * dropped)
+                    continue
                 if self.native_tools and "does not support tools" in msg:
                     out(yellow(f"  [{self.model} has no native tool calling - switching to text tool calls]"))
                     self.native_tools = False
@@ -1151,17 +1338,19 @@ class Agent:
                 self.messages.append({"role": "assistant", "content": text, "raw": raw, "tool_calls": calls})
                 if not calls:
                     problem = (CUT_OFF_TEXT if self.stats.get("truncated") else
-                               BAD_CALL_TEXT if ATTEMPTED_CALL_RE.search(text) else None)
+                               BAD_CALL_TEXT if failed_call(text) else None)
+                    if not problem and call_blocks(text):
+                        out(dim("  [a tool call quoted in the reply was not run]"))
                     if problem and nudges < MAX_NUDGES:
                         nudges += 1
-                        out(yellow(f"  [{'reply cut off' if problem == CUT_OFF_TEXT else 'unreadable tool call'} - asking the model to retry]"))
-                        self.messages.append({"role": "user", "content": problem})
+                        out(yellow(f"  [{'reply cut off' if problem == CUT_OFF_TEXT else 'tool call not run'} - asking the model to retry]"))
+                        self.messages.append({"role": "user", "content": problem, "auto": True})
                         continue
                     if problem:
-                        out(yellow("  [the model's reply is still cut off or unreadable - stopping]"))
+                        out(yellow("  [the model's reply is still cut off or its call unusable - stopping]"))
                     elif not text.strip() and not nudged:
                         nudged = True
-                        self.messages.append({"role": "user", "content": "(Your last reply was empty. Continue with the task: call a tool or give your answer.)"})
+                        self.messages.append({"role": "user", "auto": True, "content": "(Your last reply was empty. Continue with the task: call a tool or give your answer.)"})
                         continue
                     break
                 for call in calls:
@@ -1171,6 +1360,7 @@ class Agent:
                     if len(recent) == 3 and len(set(recent)) == 1:
                         result += "\n[note: you have made this exact call 3 times in a row. Change your approach.]"
                     self.messages.append({"role": "tool", "id": call["id"], "name": call["name"], "content": result})
+                self.save_session()
             else:
                 out(yellow(f"  [stopped after {MAX_STEPS} steps - say 'continue' to keep going]"))
         except KeyboardInterrupt:
@@ -1182,6 +1372,7 @@ class Agent:
             out(yellow("  [interrupted - you can type a new message]"))
         except BackendError as e:
             out(red(f"  [model server error: {e}]"))
+        self.save_session()
         self.status_line()
 
     def status_line(self):
@@ -1200,6 +1391,7 @@ HELP = """Commands:
   /think                toggle model reasoning    /yolo       toggle auto-approve tools
   /ctx [tokens]         show or set context size  /compact    shrink conversation now
   /clear                start a new conversation  /cd <dir>   change working directory
+  /resume               reload the saved chat for the folder you started in
   /exit                 quit (or Ctrl-D)
 Ctrl-C interrupts the model. End a line with \\ for multi-line input; pasting multi-line text works too."""
 
@@ -1220,6 +1412,32 @@ def pick_model(backend, requested, state):
     if len(models) == 1 or not sys.stdin.isatty():
         return sorted(models, key=lambda m: m["tools"] is False)[0]["name"]
     return choose_model(models)
+
+
+def connect(url, api_key, requested, state):
+    """(backend, model). Without a URL, try the last local server used first, and when a model is
+    named, take the server that actually has it."""
+    if url:
+        backend = Backend.detect(url, api_key)
+        return backend, pick_model(backend, requested, state)
+    last = state.get("server")
+    order = sorted(CANDIDATE_SERVERS, key=lambda s: s != last)
+    found = []
+    for base in order:
+        try:
+            backend = Backend.detect(base, api_key)
+            if not requested:
+                return backend, pick_model(backend, None, state)
+            found.append((backend, [m["name"] for m in backend.models()]))
+        except BackendError:
+            continue
+    if not found:
+        raise BackendError("no local model server found (tried " + ", ".join(order) + ")")
+    for matches in (lambda n: n == requested, lambda n: requested.lower() in n.lower()):
+        for backend, names in found:
+            if name := next((n for n in names if matches(n)), None):
+                return backend, name
+    raise BackendError(f"model '{requested}' not found. Available: {', '.join(n for _, names in found for n in names)}")
 
 
 def fallbacks_from_env(args):
@@ -1290,6 +1508,7 @@ def handle_command(agent, line, state):
     elif cmd == "/clear":
         agent.messages.clear()
         agent.last_prompt_tokens = 0
+        agent.session_started = False
         out(dim("  conversation cleared"))
     elif cmd == "/models":
         model_table(agent.backend.models(), agent.model)
@@ -1324,7 +1543,14 @@ def handle_command(agent, line, state):
             agent.ctx_override = agent.num_ctx = int(arg)
         out(dim(f"  context window: {agent.num_ctx} tokens"))
     elif cmd == "/compact":
-        agent.compact(force=True)
+        try:
+            agent.compact(force=True)
+            agent.save_session()
+        except KeyboardInterrupt:
+            out(yellow("  [interrupted - nothing summarised]"))
+    elif cmd == "/resume":
+        n = agent.resume_session()
+        out(dim(f"  resumed {n} messages · cwd {agent.tools.cwd}" if n else "  no saved chat for this folder"))
     elif cmd == "/cd":
         p = agent.tools.path(arg or "~")
         if os.path.isdir(p):
@@ -1345,6 +1571,7 @@ def main():
     ap.add_argument("--ctx", type=int, default=int(os.environ.get("LOCALCODE_CTX", 0)) or None, help=f"context window (default {DEFAULT_CTX}; {MAGNITUDE_CTX} on Magnitude)")
     ap.add_argument("--temperature", type=float, default=float(os.environ.get("LOCALCODE_TEMPERATURE") or DEFAULT_TEMPERATURE),
                     help=f"sampling temperature (default {DEFAULT_TEMPERATURE})")
+    ap.add_argument("--resume", action="store_true", help="continue the saved chat for this folder")
     ap.add_argument("--yolo", action="store_true", help="don't ask before running commands or editing files")
     ap.add_argument("--no-think", action="store_true", help="disable model reasoning")
     ap.add_argument("--fallback-url", default=os.environ.get("LOCALCODE_FALLBACK_URL"), help="server to switch to if the main one errors")
@@ -1359,8 +1586,7 @@ def main():
     state = load_state()
     try:
         try:
-            backend = Backend.detect(args.url, args.api_key)
-            model = pick_model(backend, args.model or os.environ.get("LOCALCODE_MODEL"), state)
+            backend, model = connect(args.url, args.api_key, args.model or os.environ.get("LOCALCODE_MODEL"), state)
         except BackendError as e:
             if not args.fallbacks:
                 raise
@@ -1371,12 +1597,20 @@ def main():
         out(dim("Start Ollama (`ollama serve`) or LM Studio / llama.cpp, or pass --url."))
         sys.exit(1)
     state.setdefault("models", {})[backend.base] = model
+    if backend.base in CANDIDATE_SERVERS:  # local only: never default to a remote server later
+        state["server"] = backend.base
     save_state(state)
 
     if args.serve:
         return serve(args, backend, model)
 
     agent = Agent(backend, model, args)
+
+    resumed = 0
+    if args.resume or not args.prompt:  # one-shot runs only touch the saved chat when asked to
+        agent.use_session(agent.tools.cwd)
+    if args.resume:
+        resumed = agent.resume_session()
 
     if args.prompt:
         agent.turn(args.prompt)
@@ -1392,6 +1626,10 @@ def main():
     out(bold("localcode") + dim(f"  {model} · {backend.label()} · ctx {agent.num_ctx}"
                                 + (" · thinking" if agent.think else "") + (" · yolo" if agent.yolo else "")))
     out(dim(f"  {agent.tools.cwd}  ·  /help for commands"))
+    if resumed:
+        out(dim(f"  resumed {resumed} messages"))
+    elif os.path.exists(agent.session):
+        out(dim("  a saved chat exists for this folder: /resume to continue it"))
     if agent.swap_warning():
         out(yellow("  " + agent.swap_warning()))
     while True:
